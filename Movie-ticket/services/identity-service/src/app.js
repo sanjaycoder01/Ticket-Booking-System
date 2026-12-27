@@ -6,44 +6,64 @@ const { getRedisClient } = require('./config/redis');
 const {
   createAuthRateLimiters,
   loadRateLimitConfigFromEnv,
+  parseTrustProxy,
 } = require('./middleware/redisRateLimiter');
 const AppError = require('./utils/appError');
 
-const app = express();
+function createApp({ redisClient, rateLimitConfig } = {}) {
+  const app = express();
 
-// Resolve Redis client dynamically so tests can inject a mock/dedicated client on app.locals.
-const { ipLimiter, loginAccountLimiter } = createAuthRateLimiters({
-  getRedisClient: () => app.locals.redisClient || getRedisClient(),
-  config: loadRateLimitConfigFromEnv(),
-});
+  // Only trust reverse-proxy forwarding headers when explicitly configured.
+  app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
 
-app.locals.rateLimiters = {
-  ipLimiter,
-  loginAccountLimiter,
-};
+  if (redisClient) {
+    app.locals.redisClient = redisClient;
+  }
 
-app.use(express.json());
-
-app.get('/health', (req, res) => {
-  return res.status(200).json({
-    success: true,
-    service: 'identity-service',
-    status: 'ok',
+  // Resolve Redis client dynamically so tests can inject a mock/dedicated client on app.locals.
+  const { ipLimiter, loginLimiter } = createAuthRateLimiters({
+    getRedisClient: () => app.locals.redisClient || getRedisClient(),
+    config: rateLimitConfig || loadRateLimitConfigFromEnv(),
   });
-});
 
-// Two independent Redis-backed rate limits:
-// 1. IP-based limit across /api/v1/* (configure `trust proxy` behind API Gateway later)
-// 2. Account-based limit specifically on POST /api/v1/auth/login
-app.use('/api/v1', ipLimiter);
-app.post('/api/v1/auth/login', loginAccountLimiter);
-app.use('/api/v1/auth', authRoutes);
-app.use('/api/v1/users', userRoutes);
+  app.locals.rateLimiters = {
+    ipLimiter,
+    loginLimiter,
+  };
 
-app.use((req, res, next) => {
-  return next(new AppError(`Route not found: ${req.method} ${req.originalUrl}`, 404));
-});
+  app.use(express.json());
 
-app.use(errorHandler);
+  app.get('/health', (req, res) => {
+    return res.status(200).json({
+      success: true,
+      service: 'identity-service',
+      status: 'ok',
+    });
+  });
+
+  // Rate limiting:
+  // - POST /api/v1/auth/login evaluates BOTH IP and account buckets atomically in one Lua call.
+  // - All other /api/v1/* routes evaluate only the IP bucket.
+  app.use('/api/v1', (req, res, next) => {
+    if (req.method === 'POST' && req.path === '/auth/login') {
+      return loginLimiter(req, res, next);
+    }
+    return ipLimiter(req, res, next);
+  });
+
+  app.use('/api/v1/auth', authRoutes);
+  app.use('/api/v1/users', userRoutes);
+
+  app.use((req, res, next) => {
+    return next(new AppError(`Route not found: ${req.method} ${req.originalUrl}`, 404));
+  });
+
+  app.use(errorHandler);
+
+  return app;
+}
+
+const app = createApp();
+app.createApp = createApp;
 
 module.exports = app;

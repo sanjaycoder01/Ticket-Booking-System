@@ -3,6 +3,7 @@ require('dotenv').config();
 const app = require('./app');
 const { connectDatabase, disconnectDatabase } = require('./config/database');
 const { connectRedis, disconnectRedis } = require('./config/redis');
+const { resolveDefaultFailMode } = require('./middleware/redisRateLimiter');
 
 const PORT = Number.parseInt(process.env.PORT, 10) || 3001;
 
@@ -18,14 +19,21 @@ function validateEnvironment() {
 async function startServer() {
   validateEnvironment();
 
+  const failMode = resolveDefaultFailMode();
+  if (process.env.NODE_ENV === 'production' && failMode === 'open') {
+    console.warn(
+      'SECURITY WARNING: RATE_LIMIT_FAIL_MODE=open in production relaxes auth rate limits if Redis goes down.'
+    );
+  }
+
   await connectDatabase();
   console.log('Identity Service connected to MongoDB');
 
   try {
     await connectRedis();
-    console.log('Identity Service connected to Redis');
+    console.log(`Identity Service connected to Redis (rate-limit fail mode: ${failMode})`);
   } catch (err) {
-    if (process.env.RATE_LIMIT_FAIL_MODE === 'closed') {
+    if (failMode === 'closed') {
       throw err;
     }
     console.warn(
