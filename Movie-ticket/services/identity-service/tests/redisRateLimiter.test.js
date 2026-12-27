@@ -4,8 +4,10 @@ process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-secret-for-redis-rate-limiter-tests';
 
 const {
-  LEAKY_BUCKET_LUA,
+  MULTI_LEAKY_BUCKET_LUA,
   calculateTtlMs,
+  resolveDefaultFailMode,
+  parseTrustProxy,
   hashIdentifier,
   createRedisLeakyBucketLimiter,
   createAuthRateLimiters,
@@ -14,59 +16,83 @@ const { User } = require('../src/models/user.model');
 const app = require('../src/app');
 
 /**
- * In-memory fake Redis mirroring the exact semantics of LEAKY_BUCKET_LUA
- * (level fills up to capacity, leaks continuously, auto-expires via TTL)
- * so tests run deterministically even when Redis isn't started.
+ * In-memory fake Redis mirroring MULTI_LEAKY_BUCKET_LUA semantics exactly:
+ * - Evaluates ALL buckets before incrementing ANY bucket (joint atomicity).
+ * - Handles missing, expired, and old/stale hash formats (e.g. token-bucket fields).
  */
 function createFakeRedis(getNow = () => Date.now()) {
   const store = new Map();
 
-  const evalFn = jest.fn(async (script, numKeys, key, capArg, rateArg, nowArg, reqArg, ttlArg) => {
-    expect(script).toBe(LEAKY_BUCKET_LUA);
-    expect(numKeys).toBe(1);
+  const evalFn = jest.fn(async (script, numKeys, ...rest) => {
+    expect(script).toBe(MULTI_LEAKY_BUCKET_LUA);
+    const keys = rest.slice(0, numKeys);
+    const nowMs = Number(rest[numKeys]);
+    const requested = Number(rest[numKeys + 1]);
 
-    const capacity = Number(capArg);
-    const leakRatePerMs = Number(rateArg);
-    const nowMs = Number(nowArg);
-    const requested = Number(reqArg);
-    const ttlMs = Number(ttlArg);
+    const levels = [];
+    const capacities = [];
+    const ttls = [];
 
-    const existing = store.get(key);
-    let level;
-    let lastLeakMs;
+    let allowed = 1;
+    let blockingIndex = 0;
+    let maxRetryAfterMs = 0;
 
-    if (!existing || existing.expiresAt <= getNow()) {
-      level = 0;
-      lastLeakMs = nowMs;
-    } else {
-      level = existing.level;
-      lastLeakMs = existing.lastLeakMs;
+    for (let i = 0; i < numKeys; i += 1) {
+      const base = numKeys + 2 + i * 3;
+      const capacity = Number(rest[base]);
+      const leakPerMinute = Number(rest[base + 1]);
+      const leakRatePerMs = leakPerMinute / 60000;
+      const ttlMs = Number(rest[base + 2]);
+
+      capacities[i] = capacity;
+      ttls[i] = ttlMs;
+
+      const existing = store.get(keys[i]);
+      let level;
+      let lastLeakMs;
+
+      if (
+        !existing ||
+        existing.expiresAt <= getNow() ||
+        typeof existing.level !== 'number' ||
+        typeof existing.lastLeakMs !== 'number' ||
+        existing.level < 0
+      ) {
+        level = 0;
+        lastLeakMs = nowMs;
+      } else {
+        level = existing.level;
+        lastLeakMs = existing.lastLeakMs;
+      }
+
+      const elapsedMs = Math.max(0, nowMs - lastLeakMs);
+      level = Math.max(0, level - elapsedMs * leakRatePerMs);
+      levels[i] = level;
+
+      if (level + requested > capacity) {
+        allowed = 0;
+        const overflow = level + requested - capacity;
+        const retryMs = Math.max(1, Math.ceil((overflow * 60000) / leakPerMinute - 1e-9));
+        if (retryMs > maxRetryAfterMs) {
+          maxRetryAfterMs = retryMs;
+          blockingIndex = i + 1;
+        }
+      }
     }
 
-    const elapsedMs = Math.max(0, nowMs - lastLeakMs);
-    level = Math.max(0, level - elapsedMs * leakRatePerMs);
-    lastLeakMs = nowMs;
-
-    let allowed = 0;
-    let retryAfterMs = 0;
-
-    if (level + requested <= capacity) {
-      level += requested;
-      allowed = 1;
-    } else {
-      const overflow = level + requested - capacity;
-      retryAfterMs = Math.ceil(overflow / leakRatePerMs);
+    const response = [allowed, blockingIndex, maxRetryAfterMs];
+    for (let i = 0; i < numKeys; i += 1) {
+      const finalLevel = allowed === 1 ? levels[i] + requested : levels[i];
+      store.set(keys[i], {
+        level: finalLevel,
+        lastLeakMs: nowMs,
+        ttlMs: ttls[i],
+        expiresAt: nowMs + ttls[i],
+      });
+      response.push(Math.max(0, Math.floor(capacities[i] - finalLevel)));
     }
 
-    store.set(key, {
-      level,
-      lastLeakMs,
-      ttlMs,
-      expiresAt: nowMs + ttlMs,
-    });
-
-    const remaining = Math.max(0, Math.floor(capacity - level));
-    return [allowed, remaining, retryAfterMs];
+    return response;
   });
 
   return {
@@ -101,7 +127,7 @@ function createMockRes() {
   return res;
 }
 
-describe('Redis Leaky Bucket Rate Limiter', () => {
+describe('Redis Multi-Bucket Leaky Bucket Rate Limiter', () => {
   let now;
   let nowSpy;
   let fakeRedis;
@@ -122,166 +148,68 @@ describe('Redis Leaky Bucket Rate Limiter', () => {
     jest.restoreAllMocks();
   });
 
-  describe('Helpers & configuration', () => {
+  describe('Helpers, security defaults & validation', () => {
     it('calculates TTL as 2x full drain period with 60s minimum', () => {
       expect(calculateTtlMs(5, 5 / 60000)).toBe(120_000);
       expect(calculateTtlMs(10, 10 / 60000)).toBe(120_000);
       expect(calculateTtlMs(1, 10 / 60000)).toBe(60_000);
     });
 
-    it('rejects invalid limiter options', () => {
+    it('defaults failMode to closed in production and open in dev/test', () => {
+      expect(resolveDefaultFailMode({ NODE_ENV: 'production' })).toBe('closed');
+      expect(resolveDefaultFailMode({ NODE_ENV: 'development' })).toBe('open');
+      expect(resolveDefaultFailMode({ NODE_ENV: 'test' })).toBe('open');
+      expect(resolveDefaultFailMode({ NODE_ENV: 'production', RATE_LIMIT_FAIL_MODE: 'open' })).toBe(
+        'open'
+      );
+      expect(resolveDefaultFailMode({ NODE_ENV: 'development', RATE_LIMIT_FAIL_MODE: 'closed' })).toBe(
+        'closed'
+      );
+    });
+
+    it('parses TRUST_PROXY settings safely', () => {
+      expect(parseTrustProxy(undefined)).toBe(false);
+      expect(parseTrustProxy('')).toBe(false);
+      expect(parseTrustProxy('false')).toBe(false);
+      expect(parseTrustProxy('true')).toBe(true);
+      expect(parseTrustProxy('1')).toBe(1);
+      expect(parseTrustProxy('loopback')).toBe('loopback');
+    });
+
+    it('rejects invalid limiter configuration', () => {
       expect(() =>
         createRedisLeakyBucketLimiter({
           getRedisClient: () => fakeRedis,
-          scope: 'ip',
-          capacity: 0,
-          leakPerMinute: 5,
-          keyGenerator: () => 'k',
+          buckets: [],
+        })
+      ).toThrow(/at least one/i);
+
+      expect(() =>
+        createRedisLeakyBucketLimiter({
+          getRedisClient: () => fakeRedis,
+          buckets: [{ scope: 'ip', capacity: 0, leakPerMinute: 5, keyGenerator: () => 'k' }],
         })
       ).toThrow(/capacity/i);
 
       expect(() =>
         createRedisLeakyBucketLimiter({
           getRedisClient: () => fakeRedis,
-          scope: 'ip',
-          capacity: 5,
-          leakPerMinute: -1,
-          keyGenerator: () => 'k',
+          buckets: [{ scope: 'ip', capacity: 5, leakPerMinute: -1, keyGenerator: () => 'k' }],
         })
       ).toThrow(/leakPerMinute/i);
 
       expect(() =>
         createRedisLeakyBucketLimiter({
           getRedisClient: () => fakeRedis,
-          scope: 'ip',
-          capacity: 5,
-          leakPerMinute: 5,
           failMode: 'invalid',
-          keyGenerator: () => 'k',
+          buckets: [{ scope: 'ip', capacity: 5, leakPerMinute: 5, keyGenerator: () => 'k' }],
         })
       ).toThrow(/failMode/i);
     });
   });
 
-  describe('Shared multi-instance & independent limits', () => {
-    it('shares account bucket level across multiple Identity Service instances', async () => {
-      const config = {
-        keyPrefix: 'rl',
-        ipCapacity: 100,
-        ipLeakPerMinute: 100,
-        accountCapacity: 5,
-        accountLeakPerMinute: 5,
-        failMode: 'open',
-      };
-
-      const instanceA = createAuthRateLimiters({ getRedisClient: () => fakeRedis, config });
-      const instanceB = createAuthRateLimiters({ getRedisClient: () => fakeRedis, config });
-
-      const sendLogin = async (limiter, ip, email) => {
-        const req = { ip, body: { email } };
-        const res = createMockRes();
-        const next = jest.fn();
-        await limiter.loginAccountLimiter(req, res, next);
-        return { res, next };
-      };
-
-      // Distributed brute-force across 5 distinct IPs + 2 service instances for same account
-      await sendLogin(instanceA, '1.1.1.1', 'Alice@Example.COM');
-      await sendLogin(instanceB, '1.1.1.2', '  alice@example.com  ');
-      await sendLogin(instanceA, '1.1.1.3', 'alice@example.com');
-      await sendLogin(instanceB, '1.1.1.4', 'ALICE@example.com');
-      const fifth = await sendLogin(instanceA, '1.1.1.5', 'alice@example.com');
-      expect(fifth.next).toHaveBeenCalledTimes(1);
-      expect(fifth.res.headers['X-RateLimit-Remaining']).toBe('0');
-
-      // 6th attempt from a brand-new IP on instanceB overflows the bucket -> 429!
-      const sixth = await sendLogin(instanceB, '9.9.9.9', 'alice@example.com');
-      expect(sixth.next).not.toHaveBeenCalled();
-      expect(sixth.res.statusCode).toBe(429);
-      expect(sixth.res.headers['X-RateLimit-Scope']).toBe('account');
-      expect(sixth.res.headers['Retry-After']).toBe('12');
-
-      // Redis key uses hashed email, never plaintext email.
-      const storedKeys = Array.from(fakeRedis.store.keys());
-      expect(storedKeys).toEqual([`rl:account:login:${hashIdentifier('alice@example.com')}`]);
-      expect(storedKeys[0]).not.toContain('alice');
-      expect(fakeRedis.store.get(storedKeys[0]).level).toBe(5);
-
-      // Another account from the same IP has its own empty bucket.
-      const bob = await sendLogin(instanceB, '9.9.9.9', 'bob@example.com');
-      expect(bob.next).toHaveBeenCalledTimes(1);
-      expect(bob.res.headers['X-RateLimit-Remaining']).toBe('4');
-
-      // After 6s only 0.5 leaks -> still overflows!
-      now += 6_000;
-      const atSixSeconds = await sendLogin(instanceA, '2.2.2.2', 'alice@example.com');
-      expect(atSixSeconds.next).not.toHaveBeenCalled();
-      expect(atSixSeconds.res.statusCode).toBe(429);
-      expect(atSixSeconds.res.headers['Retry-After']).toBe('6');
-
-      // After another 6s (12s total) 1.0 leaks -> level is 4.0 -> allowed!
-      now += 6_000;
-      const atTwelveSeconds = await sendLogin(instanceA, '2.2.2.2', 'alice@example.com');
-      expect(atTwelveSeconds.next).toHaveBeenCalledTimes(1);
-    });
-
-    it('skips account limiter when email is missing or non-string', async () => {
-      const { loginAccountLimiter } = createAuthRateLimiters({
-        getRedisClient: () => fakeRedis,
-      });
-
-      const req = { ip: '1.1.1.1', body: {} };
-      const res = createMockRes();
-      const next = jest.fn();
-      await loginAccountLimiter(req, res, next);
-
-      expect(next).toHaveBeenCalledTimes(1);
-      expect(fakeRedis.eval).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('Redis outage behavior', () => {
-    it('allows requests when failMode is open', async () => {
-      const failingRedis = { eval: jest.fn().mockRejectedValue(new Error('Redis down')) };
-      const limiter = createRedisLeakyBucketLimiter({
-        getRedisClient: () => failingRedis,
-        scope: 'ip',
-        capacity: 5,
-        leakPerMinute: 5,
-        failMode: 'open',
-        keyGenerator: () => 'rl:ip:test',
-      });
-
-      const res = createMockRes();
-      const next = jest.fn();
-      await limiter({ ip: '1.1.1.1' }, res, next);
-
-      expect(next).toHaveBeenCalledTimes(1);
-    });
-
-    it('returns 503 when failMode is closed', async () => {
-      const failingRedis = { eval: jest.fn().mockRejectedValue(new Error('Redis down')) };
-      const limiter = createRedisLeakyBucketLimiter({
-        getRedisClient: () => failingRedis,
-        scope: 'ip',
-        capacity: 5,
-        leakPerMinute: 5,
-        failMode: 'closed',
-        keyGenerator: () => 'rl:ip:test',
-      });
-
-      const res = createMockRes();
-      const next = jest.fn();
-      await limiter({ ip: '1.1.1.1' }, res, next);
-
-      expect(next).not.toHaveBeenCalled();
-      expect(res.statusCode).toBe(503);
-      expect(res.body.success).toBe(false);
-    });
-  });
-
-  describe('Express app integration', () => {
-    it('enforces independent account limit (5) and IP limit (10) on login', async () => {
+  describe('Joint atomicity, nonexistent emails, expiry & stale formats', () => {
+    it('does NOT charge the IP bucket when the account bucket rejects (jointly atomic)', async () => {
       for (let i = 1; i <= 5; i += 1) {
         const res = await request(app)
           .post('/api/v1/auth/login')
@@ -291,6 +219,7 @@ describe('Redis Leaky Bucket Rate Limiter', () => {
         expect(res.headers['x-ratelimit-remaining']).toBe(String(5 - i));
       }
 
+      // 6th attempt for target@example.com is blocked by account bucket.
       const blockedByAccount = await request(app)
         .post('/api/v1/auth/login')
         .send({ email: 'target@example.com', password: 'WrongPassword123!' });
@@ -298,24 +227,167 @@ describe('Redis Leaky Bucket Rate Limiter', () => {
       expect(blockedByAccount.headers['x-ratelimit-scope']).toBe('account');
       expect(blockedByAccount.headers['retry-after']).toBe('12');
 
-      // Same IP can still try 4 different accounts until IP bucket (10 total) fills.
-      for (let i = 1; i <= 4; i += 1) {
+      // IP bucket level must STILL be 5 (NOT 6!).
+      const ipKey = Array.from(fakeRedis.store.keys()).find((k) => k.startsWith('rl:ip:'));
+      expect(fakeRedis.store.get(ipKey).level).toBe(5);
+
+      // Therefore 5 MORE login attempts for different emails still succeed before IP hits 10!
+      for (let i = 1; i <= 5; i += 1) {
         const res = await request(app)
           .post('/api/v1/auth/login')
           .send({ email: `other${i}@example.com`, password: 'WrongPassword123!' });
         expect(res.status).toBe(401);
       }
 
-      // 11th request from this IP overflows the IP bucket (5 + 1 + 4 = 10 already filled).
+      // 11th accepted-level attempt overflows the IP bucket.
       const blockedByIp = await request(app)
         .post('/api/v1/auth/login')
-        .send({ email: 'brandnew@example.com', password: 'WrongPassword123!' });
+        .send({ email: 'overflow@example.com', password: 'WrongPassword123!' });
       expect(blockedByIp.status).toBe(429);
       expect(blockedByIp.headers['x-ratelimit-scope']).toBe('ip');
+      expect(blockedByIp.headers['retry-after']).toBe('6');
 
-      // Health endpoint stays exempt.
+      // Health endpoint stays exempt even when IP bucket is full.
       const health = await request(app).get('/health');
       expect(health.status).toBe(200);
+    });
+
+    it('rate-limits nonexistent email addresses identically to real accounts', async () => {
+      for (let i = 0; i < 5; i += 1) {
+        const res = await request(app)
+          .post('/api/v1/auth/login')
+          .send({ email: 'doesnotexist@example.com', password: 'WrongPassword123!' });
+        expect(res.status).toBe(401);
+      }
+
+      const sixth = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ email: 'DOESNOTEXIST@example.com', password: 'WrongPassword123!' });
+      expect(sixth.status).toBe(429);
+      expect(sixth.headers['x-ratelimit-scope']).toBe('account');
+      expect(sixth.headers['retry-after']).toBe('12');
+
+      const accKey = `rl:account:login:${hashIdentifier('doesnotexist@example.com')}`;
+      expect(fakeRedis.store.has(accKey)).toBe(true);
+    });
+
+    it('resets safely when encountering old token-bucket key format or expired keys', async () => {
+      const oldIpKey = 'rl:ip:::ffff:127.0.0.1';
+      fakeRedis.store.set(oldIpKey, {
+        tokens: 0,
+        last_refill_ms: now,
+        expiresAt: now + 60_000,
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ email: 'fresh@example.com', password: 'WrongPassword123!' });
+      expect(res.status).toBe(401);
+
+      // Expired key also resets cleanly.
+      now += 130_000;
+      const afterExpiry = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ email: 'fresh@example.com', password: 'WrongPassword123!' });
+      expect(afterExpiry.status).toBe(401);
+      expect(afterExpiry.headers['x-ratelimit-remaining']).toBe('4');
+    });
+
+    it('checks only IP bucket when login email is missing so validation returns 400', async () => {
+      const res = await request(app).post('/api/v1/auth/login').send({ password: 'abc' });
+      expect(res.status).toBe(400);
+      expect(fakeRedis.eval).toHaveBeenCalledTimes(1);
+      expect(fakeRedis.eval.mock.calls[0][1]).toBe(1); // Only 1 key (IP) passed!
+    });
+  });
+
+  describe('Multiple Express service instances sharing Redis', () => {
+    it('enforces shared account limits across two separate Express app instances', async () => {
+      const instanceA = app.createApp({ redisClient: fakeRedis });
+      const instanceB = app.createApp({ redisClient: fakeRedis });
+
+      // 3 attempts on instanceA + 2 on instanceB = 5 total shared in Redis.
+      for (let i = 0; i < 3; i += 1) {
+        const res = await request(instanceA)
+          .post('/api/v1/auth/login')
+          .send({ email: 'shared@example.com', password: 'WrongPassword123!' });
+        expect(res.status).toBe(401);
+      }
+
+      for (let i = 0; i < 2; i += 1) {
+        const res = await request(instanceB)
+          .post('/api/v1/auth/login')
+          .send({ email: 'SHARED@example.com', password: 'WrongPassword123!' });
+        expect(res.status).toBe(401);
+      }
+
+      // 6th attempt on instanceA is rejected with 429!
+      const blocked = await request(instanceA)
+        .post('/api/v1/auth/login')
+        .send({ email: 'shared@example.com', password: 'WrongPassword123!' });
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers['x-ratelimit-scope']).toBe('account');
+
+      // After 6s only 0.5 leaks -> still rejected (Retry-After: 6).
+      now += 6_000;
+      const atSix = await request(instanceB)
+        .post('/api/v1/auth/login')
+        .send({ email: 'shared@example.com', password: 'WrongPassword123!' });
+      expect(atSix.status).toBe(429);
+      expect(atSix.headers['retry-after']).toBe('6');
+
+      // After 12s total, 1 slot drains -> allowed!
+      now += 6_000;
+      const atTwelve = await request(instanceA)
+        .post('/api/v1/auth/login')
+        .send({ email: 'shared@example.com', password: 'WrongPassword123!' });
+      expect(atTwelve.status).toBe(401);
+    });
+  });
+
+  describe('Redis outage behavior', () => {
+    it('allows requests when failMode is open', async () => {
+      const failingRedis = { eval: jest.fn().mockRejectedValue(new Error('Redis down')) };
+      const { ipLimiter } = createAuthRateLimiters({
+        getRedisClient: () => failingRedis,
+        config: {
+          keyPrefix: 'rl',
+          ipCapacity: 5,
+          ipLeakPerMinute: 5,
+          accountCapacity: 5,
+          accountLeakPerMinute: 5,
+          failMode: 'open',
+        },
+      });
+
+      const res = createMockRes();
+      const next = jest.fn();
+      await ipLimiter({ ip: '1.1.1.1' }, res, next);
+
+      expect(next).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns 503 when failMode is closed', async () => {
+      const failingRedis = { eval: jest.fn().mockRejectedValue(new Error('Redis down')) };
+      const { ipLimiter } = createAuthRateLimiters({
+        getRedisClient: () => failingRedis,
+        config: {
+          keyPrefix: 'rl',
+          ipCapacity: 5,
+          ipLeakPerMinute: 5,
+          accountCapacity: 5,
+          accountLeakPerMinute: 5,
+          failMode: 'closed',
+        },
+      });
+
+      const res = createMockRes();
+      const next = jest.fn();
+      await ipLimiter({ ip: '1.1.1.1' }, res, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(res.statusCode).toBe(503);
+      expect(res.body.success).toBe(false);
     });
   });
 });

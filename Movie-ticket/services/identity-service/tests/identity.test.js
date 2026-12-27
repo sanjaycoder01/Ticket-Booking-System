@@ -39,9 +39,14 @@ function makeDoc(data) {
 beforeEach(() => {
   store.clear();
   idCounter = 1;
-  // Provide an isolated in-memory Redis stub so auth tests don't require a live Redis server.
+  // Provide an isolated in-memory Redis stub matching MULTI_LEAKY_BUCKET_LUA response shape.
   app.locals.redisClient = {
-    eval: jest.fn().mockResolvedValue([1, 9, 0]),
+    eval: jest.fn().mockImplementation(async (script, numKeys) => [
+      1,
+      0,
+      0,
+      ...Array.from({ length: numKeys }, () => 9),
+    ]),
   };
 
   jest.spyOn(User, 'findOne').mockImplementation((query) => {
@@ -299,6 +304,26 @@ describe('Identity Service API', () => {
         .get('/api/v1/users/me')
         .set('Authorization', 'Bearer invalid.jwt.token');
       expect(tampered.status).toBe(401);
+
+      const wrongIssuer = jwt.sign(
+        { sub: '507f1f77bcf86cd799439001', role: 'CUSTOMER' },
+        process.env.JWT_SECRET,
+        { issuer: 'other-service', expiresIn: 3600 }
+      );
+      const badIssRes = await request(app)
+        .get('/api/v1/users/me')
+        .set('Authorization', `Bearer ${wrongIssuer}`);
+      expect(badIssRes.status).toBe(401);
+
+      const badRole = jwt.sign(
+        { sub: '507f1f77bcf86cd799439001', role: 'SUPER_ADMIN' },
+        process.env.JWT_SECRET,
+        { issuer: 'identity-service', expiresIn: 3600 }
+      );
+      const badRoleRes = await request(app)
+        .get('/api/v1/users/me')
+        .set('Authorization', `Bearer ${badRole}`);
+      expect(badRoleRes.status).toBe(401);
     });
 
     it('returns 401 when user from valid token is deactivated', async () => {
