@@ -39,6 +39,7 @@ function makeDoc(data) {
 beforeEach(() => {
   store.clear();
   idCounter = 1;
+  app.locals.rateLimiter.reset();
 
   jest.spyOn(User, 'findOne').mockImplementation((query) => {
     const record = Array.from(store.values()).find((u) => u.email === query.email);
