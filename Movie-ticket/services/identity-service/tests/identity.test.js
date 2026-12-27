@@ -39,7 +39,10 @@ function makeDoc(data) {
 beforeEach(() => {
   store.clear();
   idCounter = 1;
-  app.locals.rateLimiter.reset();
+  // Provide an isolated in-memory Redis stub so auth tests don't require a live Redis server.
+  app.locals.redisClient = {
+    eval: jest.fn().mockResolvedValue([1, 9, 0]),
+  };
 
   jest.spyOn(User, 'findOne').mockImplementation((query) => {
     const record = Array.from(store.values()).find((u) => u.email === query.email);

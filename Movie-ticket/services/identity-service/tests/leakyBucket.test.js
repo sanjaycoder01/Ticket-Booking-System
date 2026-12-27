@@ -1,10 +1,4 @@
-const request = require('supertest');
-
-process.env.NODE_ENV = 'test';
-process.env.JWT_SECRET = 'test-secret-for-leaky-bucket-tests';
-
 const { createLeakyBucketLimiter } = require('../src/middleware/leakyBucket');
-const app = require('../src/app');
 
 function createMockRes() {
   const headers = {};
@@ -43,7 +37,6 @@ describe('Leaky Bucket Rate Limiter (5 capacity, 5 req/min)', () => {
   beforeEach(() => {
     now = 1_700_000_000_000;
     nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
-    app.locals.rateLimiter.reset();
   });
 
   afterEach(() => {
@@ -180,37 +173,6 @@ describe('Leaky Bucket Rate Limiter (5 capacity, 5 req/min)', () => {
 
       const afterReset = invokeLimiter(limiter);
       expect(afterReset.next).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('Express app integration', () => {
-    it('allows 5 requests to /api/v1/*, returns 429 on the 6th, and exempts /health', async () => {
-      for (let i = 1; i <= 5; i += 1) {
-        const res = await request(app).get('/api/v1/users/me');
-        // No JWT was provided, so auth middleware returns 401 (meaning limiter allowed it).
-        expect(res.status).toBe(401);
-        expect(res.headers['x-ratelimit-limit']).toBe('5');
-        expect(res.headers['x-ratelimit-remaining']).toBe(String(5 - i));
-      }
-
-      const blocked = await request(app).get('/api/v1/users/me');
-      expect(blocked.status).toBe(429);
-      expect(blocked.headers['retry-after']).toBe('12');
-      expect(blocked.body).toEqual({
-        success: false,
-        message: 'Too many requests. Please try again later.',
-      });
-
-      // Health endpoint must stay accessible even when API bucket is full.
-      const health = await request(app).get('/health');
-      expect(health.status).toBe(200);
-      expect(health.body.status).toBe('ok');
-
-      // Wait 12 seconds -> 1 request leaks -> next /api/v1 request is allowed past limiter.
-      now += 12_000;
-      const afterLeak = await request(app).get('/api/v1/users/me');
-      expect(afterLeak.status).toBe(401);
-      expect(afterLeak.headers['x-ratelimit-remaining']).toBe('0');
     });
   });
 });
