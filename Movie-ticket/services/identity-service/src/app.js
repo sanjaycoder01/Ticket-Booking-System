@@ -2,34 +2,25 @@ const express = require('express');
 const authRoutes = require('./routes/auth.routes');
 const userRoutes = require('./routes/user.routes');
 const errorHandler = require('./middleware/errorHandler');
+const { getRedisClient } = require('./config/redis');
 const {
-  createLeakyBucketLimiter,
-  DEFAULT_CAPACITY,
-  DEFAULT_LEAK_RATE_PER_MINUTE,
-} = require('./middleware/leakyBucket');
+  createAuthRateLimiters,
+  loadRateLimitConfigFromEnv,
+} = require('./middleware/redisRateLimiter');
 const AppError = require('./utils/appError');
 
 const app = express();
 
-function parsePositiveInt(value, fallback) {
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed) || parsed <= 0) {
-    return fallback;
-  }
-  return parsed;
-}
-
-// Configure per-IP leaky bucket limiter for API endpoints (health check stays exempt).
-// Note: configure `app.set('trust proxy', ...)` deliberately when placed behind an API Gateway.
-const apiRateLimiter = createLeakyBucketLimiter({
-  capacity: parsePositiveInt(process.env.RATE_LIMIT_CAPACITY, DEFAULT_CAPACITY),
-  leakRatePerMinute: parsePositiveInt(
-    process.env.RATE_LIMIT_PER_MINUTE,
-    DEFAULT_LEAK_RATE_PER_MINUTE
-  ),
+// Resolve Redis client dynamically so tests can inject a mock/dedicated client on app.locals.
+const { ipLimiter, loginAccountLimiter } = createAuthRateLimiters({
+  getRedisClient: () => app.locals.redisClient || getRedisClient(),
+  config: loadRateLimitConfigFromEnv(),
 });
 
-app.locals.rateLimiter = apiRateLimiter;
+app.locals.rateLimiters = {
+  ipLimiter,
+  loginAccountLimiter,
+};
 
 app.use(express.json());
 
@@ -41,7 +32,11 @@ app.get('/health', (req, res) => {
   });
 });
 
-app.use('/api/v1', apiRateLimiter);
+// Two independent Redis-backed rate limits:
+// 1. IP-based limit across /api/v1/* (configure `trust proxy` behind API Gateway later)
+// 2. Account-based limit specifically on POST /api/v1/auth/login
+app.use('/api/v1', ipLimiter);
+app.post('/api/v1/auth/login', loginAccountLimiter);
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 

@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const app = require('./app');
 const { connectDatabase, disconnectDatabase } = require('./config/database');
+const { connectRedis, disconnectRedis } = require('./config/redis');
 
 const PORT = Number.parseInt(process.env.PORT, 10) || 3001;
 
@@ -20,6 +21,18 @@ async function startServer() {
   await connectDatabase();
   console.log('Identity Service connected to MongoDB');
 
+  try {
+    await connectRedis();
+    console.log('Identity Service connected to Redis');
+  } catch (err) {
+    if (process.env.RATE_LIMIT_FAIL_MODE === 'closed') {
+      throw err;
+    }
+    console.warn(
+      `Identity Service could not connect to Redis at startup (${err.message}); continuing in fail-open mode.`
+    );
+  }
+
   const server = app.listen(PORT, () => {
     console.log(`Identity Service listening on port ${PORT}`);
   });
@@ -27,7 +40,7 @@ async function startServer() {
   const shutdown = async (signal) => {
     console.log(`${signal} received, shutting down Identity Service...`);
     server.close(async () => {
-      await disconnectDatabase();
+      await Promise.allSettled([disconnectDatabase(), disconnectRedis()]);
       process.exit(0);
     });
   };
