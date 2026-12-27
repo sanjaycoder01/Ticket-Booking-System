@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 
 const DEFAULT_EXPIRES_IN_SECONDS = 3600;
+const JWT_ISSUER = 'identity-service';
 
 function getJwtSecret() {
   const secret = process.env.JWT_SECRET;
@@ -31,6 +32,7 @@ function generateAccessToken(user) {
 
   return jwt.sign(payload, getJwtSecret(), {
     algorithm: 'HS256',
+    issuer: JWT_ISSUER,
     expiresIn: getExpiresInSeconds(),
   });
 }
@@ -38,10 +40,12 @@ function generateAccessToken(user) {
 function verifyAccessToken(token) {
   return jwt.verify(token, getJwtSecret(), {
     algorithms: ['HS256'],
+    issuer: JWT_ISSUER,
   });
 }
 
 module.exports = {
+  JWT_ISSUER,
   generateAccessToken,
   verifyAccessToken,
   getExpiresInSeconds,

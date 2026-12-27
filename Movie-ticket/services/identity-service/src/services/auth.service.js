@@ -8,6 +8,16 @@ const MAX_PASSWORD_BYTES = 72; // bcrypt silently truncates inputs longer than 7
 const DEFAULT_SALT_ROUNDS = 12;
 const MIN_SALT_ROUNDS = 10;
 
+// Lazily generated dummy hash so nonexistent-email logins still run bcrypt.compare
+// (reduces timing differences that could leak whether an account exists).
+let dummyHashPromise = null;
+function getDummyPasswordHash() {
+  if (!dummyHashPromise) {
+    dummyHashPromise = bcrypt.hash('dummy-timing-equalization-password', getSaltRounds());
+  }
+  return dummyHashPromise;
+}
+
 function normalizeEmail(email) {
   return email.trim().toLowerCase();
 }
@@ -108,6 +118,7 @@ async function loginUser(input) {
 
   const user = await User.findOne({ email }).select('+passwordHash');
   if (!user) {
+    await bcrypt.compare(password, await getDummyPasswordHash());
     throw new AppError('Invalid email or password', 401);
   }
 

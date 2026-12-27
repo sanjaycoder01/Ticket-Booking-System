@@ -1,4 +1,5 @@
 const AppError = require('../utils/appError');
+const { ROLES } = require('../models/user.model');
 const { verifyAccessToken } = require('../utils/token');
 
 function authenticate(req, res, next) {
@@ -17,7 +18,7 @@ function authenticate(req, res, next) {
   try {
     const payload = verifyAccessToken(token);
 
-    if (!payload.sub || !payload.role) {
+    if (!payload.sub || !ROLES.includes(payload.role)) {
       return next(new AppError('Authentication token is missing or invalid', 401));
     }
 
