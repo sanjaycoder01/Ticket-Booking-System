@@ -1,0 +1,15 @@
+const express = require('express');
+const movieController = require('../controllers/movie.controller');
+const showtimeController = require('../controllers/showtime.controller');
+const authenticate = require('../middleware/authenticate');
+const authorize = require('../middleware/authorize');
+
+const router = express.Router();
+
+router.get('/', movieController.listMovies);
+router.get('/:id/showtimes', showtimeController.listShowtimesByMovie);
+router.get('/:id', movieController.getMovieById);
+router.post('/', authenticate, authorize('ADMIN'), movieController.createMovie);
+router.patch('/:id', authenticate, authorize('ADMIN'), movieController.updateMovie);
+
+module.exports = router;
