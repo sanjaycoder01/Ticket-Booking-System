@@ -16,7 +16,8 @@ async function createTheatre(req, res, next) {
 async function listTheatres(req, res, next) {
   try {
     const { city, status } = req.query;
-    const theatres = await theatreService.listTheatres({ city, status });
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
+    const theatres = await theatreService.listTheatres({ city, status, isAdmin });
     return res.status(200).json({
       success: true,
       data: theatres,
@@ -28,7 +29,8 @@ async function listTheatres(req, res, next) {
 
 async function getTheatreById(req, res, next) {
   try {
-    const theatre = await theatreService.getTheatreById(req.params.id);
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
+    const theatre = await theatreService.getTheatreById(req.params.id, { isAdmin });
     return res.status(200).json({
       success: true,
       data: theatre,

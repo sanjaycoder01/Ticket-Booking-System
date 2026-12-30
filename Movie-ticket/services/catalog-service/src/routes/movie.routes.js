@@ -6,9 +6,13 @@ const authorize = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.get('/', movieController.listMovies);
-router.get('/:id/showtimes', showtimeController.listShowtimesByMovie);
-router.get('/:id', movieController.getMovieById);
+router.get('/', authenticate.optionalAuthenticate, movieController.listMovies);
+router.get(
+  '/:id/showtimes',
+  authenticate.optionalAuthenticate,
+  showtimeController.listShowtimesByMovie
+);
+router.get('/:id', authenticate.optionalAuthenticate, movieController.getMovieById);
 router.post('/', authenticate, authorize('ADMIN'), movieController.createMovie);
 router.patch('/:id', authenticate, authorize('ADMIN'), movieController.updateMovie);
 

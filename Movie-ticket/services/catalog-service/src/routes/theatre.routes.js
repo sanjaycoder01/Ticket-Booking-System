@@ -6,9 +6,9 @@ const authorize = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.get('/', theatreController.listTheatres);
+router.get('/', authenticate.optionalAuthenticate, theatreController.listTheatres);
 router.get('/:theatreId/screens', screenController.listScreensByTheatre);
-router.get('/:id', theatreController.getTheatreById);
+router.get('/:id', authenticate.optionalAuthenticate, theatreController.getTheatreById);
 router.post('/', authenticate, authorize('ADMIN'), theatreController.createTheatre);
 router.patch('/:id', authenticate, authorize('ADMIN'), theatreController.updateTheatre);
 

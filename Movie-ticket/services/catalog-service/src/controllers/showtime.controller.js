@@ -16,12 +16,14 @@ async function createShowtime(req, res, next) {
 async function listShowtimes(req, res, next) {
   try {
     const { movieId, screenId, city, date, status } = req.query;
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
     const showtimes = await showtimeService.listShowtimes({
       movieId,
       screenId,
       city,
       date,
       status,
+      isAdmin,
     });
     return res.status(200).json({
       success: true,
@@ -35,10 +37,12 @@ async function listShowtimes(req, res, next) {
 async function listShowtimesByMovie(req, res, next) {
   try {
     const { city, date, status } = req.query;
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
     const showtimes = await showtimeService.listShowtimesByMovie(req.params.id, {
       city,
       date,
       status,
+      isAdmin,
     });
     return res.status(200).json({
       success: true,
@@ -51,7 +55,8 @@ async function listShowtimesByMovie(req, res, next) {
 
 async function getShowtimeById(req, res, next) {
   try {
-    const showtime = await showtimeService.getShowtimeById(req.params.id);
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
+    const showtime = await showtimeService.getShowtimeById(req.params.id, { isAdmin });
     return res.status(200).json({
       success: true,
       data: showtime,

@@ -16,7 +16,8 @@ async function createMovie(req, res, next) {
 async function listMovies(req, res, next) {
   try {
     const { status, genre, language, search } = req.query;
-    const movies = await movieService.listMovies({ status, genre, language, search });
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
+    const movies = await movieService.listMovies({ status, genre, language, search, isAdmin });
     return res.status(200).json({
       success: true,
       data: movies,
@@ -28,7 +29,8 @@ async function listMovies(req, res, next) {
 
 async function getMovieById(req, res, next) {
   try {
-    const movie = await movieService.getMovieById(req.params.id);
+    const isAdmin = Boolean(req.user && req.user.role === 'ADMIN');
+    const movie = await movieService.getMovieById(req.params.id, { isAdmin });
     return res.status(200).json({
       success: true,
       data: movie,

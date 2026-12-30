@@ -2,6 +2,7 @@ const { Movie, MOVIE_STATUSES } = require('../models/movie.model');
 const AppError = require('../utils/appError');
 const {
   isValidObjectId,
+  assertOptionalStringQuery,
   normalizeStringArray,
   escapeRegex,
 } = require('../utils/validators');
@@ -57,41 +58,49 @@ async function createMovie(input) {
   }
 }
 
-async function listMovies({ status, genre, language, search } = {}) {
+async function listMovies({ status, genre, language, search, isAdmin = false } = {}) {
+  const safeStatus = assertOptionalStringQuery(status, 'status');
+  const safeGenre = assertOptionalStringQuery(genre, 'genre');
+  const safeLanguage = assertOptionalStringQuery(language, 'language');
+  const safeSearch = assertOptionalStringQuery(search, 'search');
+
   const filter = {};
 
-  if (status) {
-    if (!MOVIE_STATUSES.includes(status)) {
+  if (safeStatus !== undefined) {
+    if (!MOVIE_STATUSES.includes(safeStatus)) {
       throw new AppError(`Status must be one of: ${MOVIE_STATUSES.join(', ')}`, 400);
     }
-    filter.status = status;
+    if (safeStatus !== 'PUBLISHED' && !isAdmin) {
+      throw new AppError('Only administrators can filter non-published movies', 403);
+    }
+    filter.status = safeStatus;
   } else {
     // Public catalogue defaults to published movies only.
     filter.status = 'PUBLISHED';
   }
 
-  if (genre) {
-    filter.genres = genre.trim().toUpperCase();
+  if (safeGenre && safeGenre.trim()) {
+    filter.genres = safeGenre.trim().toUpperCase();
   }
 
-  if (language) {
-    filter.languages = language.trim().toUpperCase();
+  if (safeLanguage && safeLanguage.trim()) {
+    filter.languages = safeLanguage.trim().toUpperCase();
   }
 
-  if (search && typeof search === 'string' && search.trim()) {
-    filter.title = { $regex: escapeRegex(search.trim()), $options: 'i' };
+  if (safeSearch && safeSearch.trim()) {
+    filter.title = { $regex: escapeRegex(safeSearch.trim()), $options: 'i' };
   }
 
   return Movie.find(filter).sort({ releaseDate: -1 }).lean();
 }
 
-async function getMovieById(id) {
+async function getMovieById(id, { isAdmin = false } = {}) {
   if (!isValidObjectId(id)) {
     throw new AppError('Invalid movie ID', 400);
   }
 
   const movie = await Movie.findById(id).lean();
-  if (!movie) {
+  if (!movie || (!isAdmin && movie.status !== 'PUBLISHED')) {
     throw new AppError('Movie not found', 404);
   }
 

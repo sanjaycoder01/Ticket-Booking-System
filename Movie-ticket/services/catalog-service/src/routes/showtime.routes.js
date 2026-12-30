@@ -5,8 +5,8 @@ const authorize = require('../middleware/authorize');
 
 const router = express.Router();
 
-router.get('/', showtimeController.listShowtimes);
-router.get('/:id', showtimeController.getShowtimeById);
+router.get('/', authenticate.optionalAuthenticate, showtimeController.listShowtimes);
+router.get('/:id', authenticate.optionalAuthenticate, showtimeController.getShowtimeById);
 router.post('/', authenticate, authorize('ADMIN'), showtimeController.createShowtime);
 router.patch('/:id/cancel', authenticate, authorize('ADMIN'), showtimeController.cancelShowtime);
 

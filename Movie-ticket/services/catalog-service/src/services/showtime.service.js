@@ -6,6 +6,7 @@ const { Showtime, SHOWTIME_STATUSES } = require('../models/showtime.model');
 const AppError = require('../utils/appError');
 const {
   isValidObjectId,
+  assertOptionalStringQuery,
   isPositiveInteger,
   escapeRegex,
 } = require('../utils/validators');
@@ -37,7 +38,14 @@ function parseDayRange(dateStr) {
   return { start, end };
 }
 
-function buildShowtimeAggregationPipeline({ movieId, screenId, city, dateRange, status }) {
+function buildShowtimeAggregationPipeline({
+  movieId,
+  screenId,
+  city,
+  dateRange,
+  status,
+  includeUnpublishedMovies = false,
+}) {
   const initialMatch = { status };
   if (movieId) {
     initialMatch.movieId = new mongoose.Types.ObjectId(movieId);
@@ -91,6 +99,7 @@ function buildShowtimeAggregationPipeline({ movieId, screenId, city, dateRange, 
       },
     },
     { $unwind: '$movie' },
+    ...(includeUnpublishedMovies ? [] : [{ $match: { 'movie.status': 'PUBLISHED' } }]),
     { $sort: { startTime: 1 } },
     {
       $project: {
@@ -238,7 +247,70 @@ async function createShowtime(input) {
   );
   validatePricingAgainstScreen(pricing, activeSeatCategories);
 
-  // 5. Prevent overlapping SCHEDULED showtimes on the same screen.
+  const normalizedPricing = pricing.map((tier) => ({
+    category: tier.category.trim().toUpperCase(),
+    pricePaise: tier.pricePaise,
+    currency: tier.currency ? tier.currency.trim().toUpperCase() : 'INR',
+  }));
+
+  const payload = {
+    movieId,
+    screenId,
+    startTime: start,
+    endTime: end,
+    timezone: timezone || 'Asia/Kolkata',
+    pricing: normalizedPricing,
+    status: 'SCHEDULED',
+  };
+
+  // In production / replica-set mode, serialize concurrent showtime writes on the same screen
+  // by bumping Screen.scheduleVersion inside a MongoDB transaction.
+  if (process.env.USE_TRANSACTIONS === 'true' || process.env.NODE_ENV === 'production') {
+    const session = await mongoose.startSession();
+    try {
+      let createdShowtime;
+      await session.withTransaction(async () => {
+        const lockedScreen = await Screen.findOneAndUpdate(
+          { _id: screenId, status: 'ACTIVE' },
+          { $inc: { scheduleVersion: 1 } },
+          { session, new: true }
+        );
+        if (!lockedScreen) {
+          throw new AppError('Referenced screen not found or inactive', 400);
+        }
+
+        const overlappingInTx = await Showtime.exists({
+          screenId,
+          status: 'SCHEDULED',
+          startTime: { $lt: end },
+          endTime: { $gt: start },
+        }).session(session);
+        if (overlappingInTx) {
+          throw new AppError(
+            'Showtime overlaps with an existing scheduled show on this screen',
+            409
+          );
+        }
+
+        const [created] = await Showtime.create([payload], { session });
+        createdShowtime = created;
+      });
+      return createdShowtime;
+    } catch (err) {
+      if (
+        err &&
+        (err.code === 112 ||
+          (Array.isArray(err.errorLabels) && err.errorLabels.includes('TransientTransactionError')))
+      ) {
+        throw new AppError('Concurrent showtime update detected; please retry', 409);
+      }
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  // Standalone local-dev path (no replica set): check overlap then create.
   const overlapping = await Showtime.exists({
     screenId,
     status: 'SCHEDULED',
@@ -249,61 +321,57 @@ async function createShowtime(input) {
     throw new AppError('Showtime overlaps with an existing scheduled show on this screen', 409);
   }
 
-  const normalizedPricing = pricing.map((tier) => ({
-    category: tier.category.trim().toUpperCase(),
-    pricePaise: tier.pricePaise,
-    currency: tier.currency ? tier.currency.trim().toUpperCase() : 'INR',
-  }));
-
-  return Showtime.create({
-    movieId,
-    screenId,
-    startTime: start,
-    endTime: end,
-    timezone: timezone || 'Asia/Kolkata',
-    pricing: normalizedPricing,
-    status: 'SCHEDULED',
-  });
+  return Showtime.create(payload);
 }
 
-async function listShowtimes({ movieId, screenId, city, date, status } = {}) {
-  const resolvedStatus = status || 'SCHEDULED';
+async function listShowtimes({ movieId, screenId, city, date, status, isAdmin = false } = {}) {
+  const safeMovieId = assertOptionalStringQuery(movieId, 'movieId');
+  const safeScreenId = assertOptionalStringQuery(screenId, 'screenId');
+  const safeCity = assertOptionalStringQuery(city, 'city');
+  const safeDate = assertOptionalStringQuery(date, 'date');
+  const safeStatus = assertOptionalStringQuery(status, 'status');
+
+  const resolvedStatus = safeStatus !== undefined ? safeStatus : 'SCHEDULED';
   if (!SHOWTIME_STATUSES.includes(resolvedStatus)) {
     throw new AppError(`Status must be one of: ${SHOWTIME_STATUSES.join(', ')}`, 400);
   }
+  if (resolvedStatus !== 'SCHEDULED' && !isAdmin) {
+    throw new AppError('Only administrators can filter non-scheduled showtimes', 403);
+  }
 
-  if (movieId && !isValidObjectId(movieId)) {
+  if (safeMovieId && !isValidObjectId(safeMovieId)) {
     throw new AppError('Invalid movieId', 400);
   }
-  if (screenId && !isValidObjectId(screenId)) {
+  if (safeScreenId && !isValidObjectId(safeScreenId)) {
     throw new AppError('Invalid screenId', 400);
   }
 
-  const hasCityFilter = Boolean(city && typeof city === 'string' && city.trim());
-  const dateRange = date ? parseDayRange(date) : null;
+  const hasCityFilter = Boolean(safeCity && safeCity.trim());
+  const dateRange = safeDate ? parseDayRange(safeDate) : null;
 
   // Use MongoDB aggregation pipeline when joining/filtering across theatre city or date.
   if (hasCityFilter || dateRange) {
     const pipeline = buildShowtimeAggregationPipeline({
-      movieId,
-      screenId,
-      city,
+      movieId: safeMovieId,
+      screenId: safeScreenId,
+      city: safeCity,
       dateRange,
       status: resolvedStatus,
+      includeUnpublishedMovies: isAdmin,
     });
     return Showtime.aggregate(pipeline);
   }
 
   // Use simple indexed query for direct movieId / screenId lookups.
   const filter = { status: resolvedStatus };
-  if (movieId) {
-    filter.movieId = movieId;
+  if (safeMovieId) {
+    filter.movieId = safeMovieId;
   }
-  if (screenId) {
-    filter.screenId = screenId;
+  if (safeScreenId) {
+    filter.screenId = safeScreenId;
   }
 
-  return Showtime.find(filter)
+  const showtimes = await Showtime.find(filter)
     .populate('movieId', 'title slug durationMinutes certification languages genres status')
     .populate({
       path: 'screenId',
@@ -315,35 +383,49 @@ async function listShowtimes({ movieId, screenId, city, date, status } = {}) {
     })
     .sort({ startTime: 1 })
     .lean();
+
+  if (isAdmin) {
+    return showtimes;
+  }
+
+  return showtimes.filter((s) => s.movieId && s.movieId.status === 'PUBLISHED');
 }
 
-async function listShowtimesByMovie(movieId, { city, date, status } = {}) {
+async function listShowtimesByMovie(movieId, { city, date, status, isAdmin = false } = {}) {
   if (!isValidObjectId(movieId)) {
     throw new AppError('Invalid movie ID', 400);
   }
 
-  const resolvedStatus = status || 'SCHEDULED';
+  const safeCity = assertOptionalStringQuery(city, 'city');
+  const safeDate = assertOptionalStringQuery(date, 'date');
+  const safeStatus = assertOptionalStringQuery(status, 'status');
+
+  const resolvedStatus = safeStatus !== undefined ? safeStatus : 'SCHEDULED';
   if (!SHOWTIME_STATUSES.includes(resolvedStatus)) {
     throw new AppError(`Status must be one of: ${SHOWTIME_STATUSES.join(', ')}`, 400);
   }
+  if (resolvedStatus !== 'SCHEDULED' && !isAdmin) {
+    throw new AppError('Only administrators can filter non-scheduled showtimes', 403);
+  }
 
   const movie = await Movie.findById(movieId).select('_id status').lean();
-  if (!movie) {
+  if (!movie || (!isAdmin && movie.status !== 'PUBLISHED')) {
     throw new AppError('Movie not found', 404);
   }
 
-  const dateRange = date ? parseDayRange(date) : null;
+  const dateRange = safeDate ? parseDayRange(safeDate) : null;
   const pipeline = buildShowtimeAggregationPipeline({
     movieId,
-    city,
+    city: safeCity,
     dateRange,
     status: resolvedStatus,
+    includeUnpublishedMovies: isAdmin,
   });
 
   return Showtime.aggregate(pipeline);
 }
 
-async function getShowtimeById(id) {
+async function getShowtimeById(id, { isAdmin = false } = {}) {
   if (!isValidObjectId(id)) {
     throw new AppError('Invalid showtime ID', 400);
   }
@@ -360,7 +442,13 @@ async function getShowtimeById(id) {
     })
     .lean();
 
-  if (!showtime) {
+  if (
+    !showtime ||
+    (!isAdmin &&
+      (showtime.status !== 'SCHEDULED' ||
+        !showtime.movieId ||
+        showtime.movieId.status !== 'PUBLISHED'))
+  ) {
     throw new AppError('Showtime not found', 404);
   }
 
@@ -372,19 +460,22 @@ async function cancelShowtime(id) {
     throw new AppError('Invalid showtime ID', 400);
   }
 
-  const showtime = await Showtime.findById(id);
-  if (!showtime) {
-    throw new AppError('Showtime not found', 404);
+  // Atomic state transition prevents double-cancel races under concurrent requests.
+  const updated = await Showtime.findOneAndUpdate(
+    { _id: id, status: 'SCHEDULED' },
+    { $set: { status: 'CANCELLED' } },
+    { new: true }
+  );
+
+  if (!updated) {
+    const existing = await Showtime.exists({ _id: id });
+    if (!existing) {
+      throw new AppError('Showtime not found', 404);
+    }
+    throw new AppError('Showtime is already cancelled or completed', 409);
   }
 
-  if (showtime.status !== 'SCHEDULED') {
-    throw new AppError(`Cannot cancel a showtime with status ${showtime.status}`, 409);
-  }
-
-  showtime.status = 'CANCELLED';
-  await showtime.save();
-
-  return showtime;
+  return updated;
 }
 
 module.exports = {

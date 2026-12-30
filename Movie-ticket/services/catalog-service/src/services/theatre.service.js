@@ -2,6 +2,7 @@ const { Theatre, THEATRE_STATUSES } = require('../models/theatre.model');
 const AppError = require('../utils/appError');
 const {
   isValidObjectId,
+  assertOptionalStringQuery,
   normalizeStringArray,
   escapeRegex,
 } = require('../utils/validators');
@@ -34,32 +35,38 @@ async function createTheatre(input) {
   }
 }
 
-async function listTheatres({ city, status } = {}) {
+async function listTheatres({ city, status, isAdmin = false } = {}) {
+  const safeCity = assertOptionalStringQuery(city, 'city');
+  const safeStatus = assertOptionalStringQuery(status, 'status');
+
   const filter = {};
 
-  if (status) {
-    if (!THEATRE_STATUSES.includes(status)) {
+  if (safeStatus !== undefined) {
+    if (!THEATRE_STATUSES.includes(safeStatus)) {
       throw new AppError(`Status must be one of: ${THEATRE_STATUSES.join(', ')}`, 400);
     }
-    filter.status = status;
+    if (safeStatus !== 'ACTIVE' && !isAdmin) {
+      throw new AppError('Only administrators can filter inactive theatres', 403);
+    }
+    filter.status = safeStatus;
   } else {
     filter.status = 'ACTIVE';
   }
 
-  if (city && typeof city === 'string' && city.trim()) {
-    filter.city = { $regex: `^${escapeRegex(city.trim())}$`, $options: 'i' };
+  if (safeCity && safeCity.trim()) {
+    filter.city = { $regex: `^${escapeRegex(safeCity.trim())}$`, $options: 'i' };
   }
 
   return Theatre.find(filter).sort({ name: 1 }).lean();
 }
 
-async function getTheatreById(id) {
+async function getTheatreById(id, { isAdmin = false } = {}) {
   if (!isValidObjectId(id)) {
     throw new AppError('Invalid theatre ID', 400);
   }
 
   const theatre = await Theatre.findById(id).lean();
-  if (!theatre) {
+  if (!theatre || (!isAdmin && theatre.status !== 'ACTIVE')) {
     throw new AppError('Theatre not found', 404);
   }
 
