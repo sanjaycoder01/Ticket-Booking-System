@@ -1,0 +1,21 @@
+{
+  "name": "catalog-service",
+  "version": "1.0.0",
+  "description": "Catalog microservice (movies, theatres, screens, showtimes, pricing) for the Movie Ticket Booking platform",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "jest --runInBand --watchman=false"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.9.5"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0"
+  }
+}
