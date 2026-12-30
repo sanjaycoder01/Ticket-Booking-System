@@ -29,8 +29,13 @@ describe('Catalog Service Mongoose Models & Indexes', () => {
         expect.arrayContaining([
           [{ slug: 1 }, expect.objectContaining({ unique: true })],
           [{ title: 'text' }, expect.anything()],
+          [{ status: 1, genres: 1, releaseDate: -1 }, expect.anything()],
+          [{ status: 1, languages: 1, releaseDate: -1 }, expect.anything()],
         ])
       );
+      // Ensure no parallel-array index remains (MongoDB forbids indexing two arrays together).
+      const hasParallelArrayIndex = indexes.some(([fields]) => fields.genres && fields.languages);
+      expect(hasParallelArrayIndex).toBe(false);
     });
 
     it('rejects non-integer duration, empty genres, and bad poster URL', () => {

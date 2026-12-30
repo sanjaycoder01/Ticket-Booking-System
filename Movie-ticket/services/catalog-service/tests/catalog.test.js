@@ -99,6 +99,20 @@ describe('Catalog Service API', () => {
         .send({});
       expect(customer.status).toBe(403);
     });
+
+    it('returns 500 (not 401) if JWT_SECRET configuration is missing', async () => {
+      const originalSecret = process.env.JWT_SECRET;
+      delete process.env.JWT_SECRET;
+      try {
+        const res = await request(app)
+          .post('/api/v1/movies')
+          .set('Authorization', 'Bearer some.jwt.token')
+          .send({});
+        expect(res.status).toBe(500);
+      } finally {
+        process.env.JWT_SECRET = originalSecret;
+      }
+    });
   });
 
   describe('Movies API', () => {
@@ -160,13 +174,60 @@ describe('Catalog Service API', () => {
       });
     });
 
-    it('returns 400 for invalid movie ID and 404 when missing', async () => {
+    it('returns 400 for invalid movie ID (including 12-char non-hex) and 404 when missing', async () => {
       const invalid = await request(app).get('/api/v1/movies/not-an-id');
       expect(invalid.status).toBe(400);
+
+      const twelveChar = await request(app).get('/api/v1/movies/abcdefghijkl');
+      expect(twelveChar.status).toBe(400);
 
       jest.spyOn(Movie, 'findById').mockReturnValue(mockLeanQuery(null));
       const missing = await request(app).get(`/api/v1/movies/${MOVIE_ID}`);
       expect(missing.status).toBe(404);
+    });
+
+    it('rejects duplicate array query params with 400 instead of 500', async () => {
+      const dupGenre = await request(app).get('/api/v1/movies?genre=ACTION&genre=DRAMA');
+      expect(dupGenre.status).toBe(400);
+
+      const dupCity = await request(app).get('/api/v1/theatres?city=Bengaluru&city=Mumbai');
+      expect(dupCity.status).toBe(400);
+
+      const dupDate = await request(app).get('/api/v1/showtimes?date=2027-01-10&date=2027-01-11');
+      expect(dupDate.status).toBe(400);
+    });
+
+    it('blocks non-public status filters and draft movie access for non-admins', async () => {
+      const draftListPublic = await request(app).get('/api/v1/movies?status=DRAFT');
+      expect(draftListPublic.status).toBe(403);
+
+      const draftListCustomer = await request(app)
+        .get('/api/v1/movies?status=DRAFT')
+        .set('Authorization', `Bearer ${makeToken('CUSTOMER')}`);
+      expect(draftListCustomer.status).toBe(403);
+
+      jest.spyOn(Movie, 'find').mockReturnValue(mockLeanQuery([]));
+      const draftListAdmin = await request(app)
+        .get('/api/v1/movies?status=DRAFT')
+        .set('Authorization', `Bearer ${makeToken('ADMIN')}`);
+      expect(draftListAdmin.status).toBe(200);
+
+      jest
+        .spyOn(Movie, 'findById')
+        .mockReturnValue(mockLeanQuery({ ...publishedMovie, status: 'DRAFT' }));
+      const draftByIdPublic = await request(app).get(`/api/v1/movies/${MOVIE_ID}`);
+      expect(draftByIdPublic.status).toBe(404);
+
+      const draftByIdAdmin = await request(app)
+        .get(`/api/v1/movies/${MOVIE_ID}`)
+        .set('Authorization', `Bearer ${makeToken('ADMIN')}`);
+      expect(draftByIdAdmin.status).toBe(200);
+
+      const inactiveTheatresPublic = await request(app).get('/api/v1/theatres?status=INACTIVE');
+      expect(inactiveTheatresPublic.status).toBe(403);
+
+      const cancelledShowsPublic = await request(app).get('/api/v1/showtimes?status=CANCELLED');
+      expect(cancelledShowsPublic.status).toBe(403);
     });
   });
 
@@ -419,6 +480,10 @@ describe('Catalog Service API', () => {
       });
       const lookups = pipeline.filter((stage) => stage.$lookup).map((s) => s.$lookup.from);
       expect(lookups).toEqual(['screens', 'theatres', 'movies']);
+      // Public aggregation must exclude unpublished movies.
+      expect(pipeline).toEqual(
+        expect.arrayContaining([{ $match: { 'movie.status': 'PUBLISHED' } }])
+      );
     });
 
     it('rejects invalid date format or impossible calendar date with 400', async () => {
@@ -429,10 +494,14 @@ describe('Catalog Service API', () => {
       expect(impossibleDate.status).toBe(400);
     });
 
-    it('uses Aggregation pipeline for GET /api/v1/movies/:id/showtimes?city= and 404s for missing movie', async () => {
+    it('uses Aggregation pipeline for GET /api/v1/movies/:id/showtimes?city= and hides missing/draft movie', async () => {
       Movie.findById.mockReturnValueOnce(mockLeanQuery(null));
       const missing = await request(app).get(`/api/v1/movies/${MOVIE_ID}/showtimes?city=Bengaluru`);
       expect(missing.status).toBe(404);
+
+      Movie.findById.mockReturnValueOnce(mockLeanQuery({ _id: MOVIE_ID, status: 'DRAFT' }));
+      const draft = await request(app).get(`/api/v1/movies/${MOVIE_ID}/showtimes?city=Bengaluru`);
+      expect(draft.status).toBe(404);
 
       const aggSpy = jest.spyOn(Showtime, 'aggregate').mockResolvedValue([]);
       const res = await request(app).get(`/api/v1/movies/${MOVIE_ID}/showtimes?city=Bengaluru`);
@@ -446,17 +515,22 @@ describe('Catalog Service API', () => {
       expect(lookups).toEqual(['screens', 'theatres', 'movies']);
     });
 
-    it('cancels a scheduled showtime and rejects double-cancel with 409', async () => {
-      const save = jest.fn().mockResolvedValue(true);
-      const doc = { _id: SHOWTIME_ID, status: 'SCHEDULED', save };
-      jest.spyOn(Showtime, 'findById').mockResolvedValue(doc);
+    it('cancels a scheduled showtime atomically and rejects double-cancel with 409', async () => {
+      const findOneAndUpdateSpy = jest
+        .spyOn(Showtime, 'findOneAndUpdate')
+        .mockResolvedValueOnce({ _id: SHOWTIME_ID, status: 'CANCELLED' })
+        .mockResolvedValueOnce(null);
+      jest.spyOn(Showtime, 'exists').mockResolvedValueOnce({ _id: SHOWTIME_ID });
 
       const first = await request(app)
         .patch(`/api/v1/showtimes/${SHOWTIME_ID}/cancel`)
         .set('Authorization', `Bearer ${makeToken('ADMIN')}`);
       expect(first.status).toBe(200);
-      expect(doc.status).toBe('CANCELLED');
-      expect(save).toHaveBeenCalledTimes(1);
+      expect(findOneAndUpdateSpy).toHaveBeenCalledWith(
+        { _id: SHOWTIME_ID, status: 'SCHEDULED' },
+        { $set: { status: 'CANCELLED' } },
+        { new: true }
+      );
 
       const second = await request(app)
         .patch(`/api/v1/showtimes/${SHOWTIME_ID}/cancel`)
