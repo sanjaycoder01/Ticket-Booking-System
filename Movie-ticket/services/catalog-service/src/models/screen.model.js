@@ -115,6 +115,11 @@ const screenSchema = new mongoose.Schema(
       },
       default: 'ACTIVE',
     },
+    // Bumped inside transactions when scheduling showtimes to serialize concurrent writes per screen.
+    scheduleVersion: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     collection: 'screens',

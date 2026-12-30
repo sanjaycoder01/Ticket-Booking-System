@@ -96,7 +96,9 @@ const movieSchema = new mongoose.Schema(
 movieSchema.index({ slug: 1 }, { unique: true });
 movieSchema.index({ status: 1, releaseDate: -1 });
 movieSchema.index({ title: 'text' });
-movieSchema.index({ status: 1, genres: 1, languages: 1 });
+// Split array indexes — MongoDB forbids indexing two parallel arrays in one compound index.
+movieSchema.index({ status: 1, genres: 1, releaseDate: -1 });
+movieSchema.index({ status: 1, languages: 1, releaseDate: -1 });
 
 const Movie = mongoose.model('Movie', movieSchema);
 
